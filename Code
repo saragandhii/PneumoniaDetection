@@ -1,1 +1,387 @@
 
+# ============================================================
+# PNEUMONIAMNIST - FINAL SELECTED MODEL: DENSENET121
+# Image size: 64 x 64
+# Random seed: 42
+# ============================================================
+
+# 1. INSTALL LIBRARIES
+
+!pip install -q medmnist scikit-learn
+
+# 2. IMPORT LIBRARIES
+
+import os
+import random
+import time
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torchvision.transforms as transforms
+import medmnist
+
+from torch.utils.data import DataLoader
+from torchvision.models import densenet121, DenseNet121_Weights
+from sklearn.metrics import confusion_matrix, roc_auc_score
+
+from google.colab import drive
+
+# 3. MOUNT GOOGLE DRIVE
+
+drive.mount('/content/drive')
+
+SAVE_DIR = "/content/drive/MyDrive/DenseNet121"
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+# 4. SETTINGS
+
+SEED = 42
+IMAGE_SIZE = 64
+BATCH_SIZE = 32
+EPOCHS = 10
+LEARNING_RATE = 0.001
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+print("Device:", device)
+
+# 5. SET RANDOM SEED
+
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+set_seed(SEED)
+
+# 6. LOAD PNEUMONIAMNIST
+
+info = medmnist.INFO["pneumoniamnist"]
+DataClass = getattr(medmnist, info["python_class"])
+
+mean = [0.485, 0.456, 0.406]
+std = [0.229, 0.224, 0.225]
+
+train_transform = transforms.Compose([
+    transforms.ToTensor(),
+    transforms.Normalize(mean=mean, std=std)
+])
+
+eval_transform = transforms.Compose([
+    transforms.ToTensor(),
+    transforms.Normalize(mean=mean, std=std)
+])
+
+train_dataset = DataClass(
+    split="train",
+    transform=train_transform,
+    download=True,
+    size=IMAGE_SIZE,
+    as_rgb=True
+)
+
+train_eval_dataset = DataClass(
+    split="train",
+    transform=eval_transform,
+    download=True,
+    size=IMAGE_SIZE,
+    as_rgb=True
+)
+
+val_dataset = DataClass(
+    split="val",
+    transform=eval_transform,
+    download=True,
+    size=IMAGE_SIZE,
+    as_rgb=True
+)
+
+# 7. CREATE DATA LOADERS
+
+generator = torch.Generator()
+generator.manual_seed(SEED)
+
+train_loader = DataLoader(
+    train_dataset,
+    batch_size=BATCH_SIZE,
+    shuffle=True,
+    generator=generator,
+    num_workers=2
+)
+
+train_eval_loader = DataLoader(
+    train_eval_dataset,
+    batch_size=BATCH_SIZE,
+    shuffle=False,
+    num_workers=2
+)
+
+val_loader = DataLoader(
+    val_dataset,
+    batch_size=BATCH_SIZE,
+    shuffle=False,
+    num_workers=2
+)
+
+print("Training images:", len(train_dataset))
+print("Validation images:", len(val_dataset))
+
+# 8. CREATE DENSENET121
+
+model = densenet121(weights=DenseNet121_Weights.DEFAULT)
+
+model.classifier = nn.Linear(
+    model.classifier.in_features,
+    2
+)
+
+model = model.to(device)
+
+criterion = nn.CrossEntropyLoss()
+
+optimizer = optim.Adam(
+    model.parameters(),
+    lr=LEARNING_RATE
+)
+
+# 9. TRAIN DENSENET121
+
+epoch_times = []
+
+for epoch in range(EPOCHS):
+
+    model.train()
+    start_time = time.time()
+
+    running_loss = 0.0
+
+    for images, labels in train_loader:
+
+        images = images.to(device)
+        labels = labels.to(device).long().view(-1)
+
+        optimizer.zero_grad()
+
+        outputs = model(images)
+        loss = criterion(outputs, labels)
+
+        loss.backward()
+        optimizer.step()
+
+        running_loss += loss.item()
+
+    epoch_time = time.time() - start_time
+    epoch_times.append(epoch_time)
+
+    average_loss = running_loss / len(train_loader)
+
+    print(
+        f"Epoch {epoch + 1}/{EPOCHS} "
+        f"| Loss: {average_loss:.4f} "
+        f"| Time: {epoch_time:.2f}s"
+    )
+
+# 10. EVALUATE MODEL
+
+def evaluate_model(model, loader):
+
+    model.eval()
+
+    all_labels = []
+    all_predictions = []
+    all_probabilities = []
+
+    with torch.no_grad():
+
+        for images, labels in loader:
+
+            images = images.to(device)
+            labels = labels.to(device).long().view(-1)
+
+            outputs = model(images)
+
+            probabilities = torch.softmax(outputs, dim=1)[:, 1]
+            predictions = torch.argmax(outputs, dim=1)
+
+            all_labels.extend(labels.cpu().numpy())
+            all_predictions.extend(predictions.cpu().numpy())
+            all_probabilities.extend(probabilities.cpu().numpy())
+
+    all_labels = np.array(all_labels)
+    all_predictions = np.array(all_predictions)
+    all_probabilities = np.array(all_probabilities)
+
+    tn, fp, fn, tp = confusion_matrix(
+        all_labels,
+        all_predictions,
+        labels=[0, 1]
+    ).ravel()
+
+    recall = tp / (tp + fn)
+    specificity = tn / (tn + fp)
+    accuracy = (tp + tn) / (tp + tn + fp + fn)
+    auc = roc_auc_score(all_labels, all_probabilities)
+
+    return {
+        "Recall": recall,
+        "Specificity": specificity,
+        "AUC": auc,
+        "Accuracy": accuracy,
+        "TP": tp,
+        "TN": tn,
+        "FP": fp,
+        "FN": fn
+    }
+
+# Training metrics
+train_metrics = evaluate_model(model, train_eval_loader)
+
+# Validation metrics
+val_metrics = evaluate_model(model, val_loader)
+
+# 11. DISPLAY RESULTS
+
+print("\nDENSENET121 RESULTS")
+
+print("\nTraining:")
+print("Recall:", round(train_metrics["Recall"], 4))
+print("Specificity:", round(train_metrics["Specificity"], 4))
+print("AUC:", round(train_metrics["AUC"], 4))
+
+print("\nValidation:")
+print("Recall:", round(val_metrics["Recall"], 4))
+print("Specificity:", round(val_metrics["Specificity"], 4))
+print("AUC:", round(val_metrics["AUC"], 4))
+print("Accuracy:", round(val_metrics["Accuracy"], 4))
+
+print("\nConfusion Matrix:")
+print("TP:", val_metrics["TP"])
+print("TN:", val_metrics["TN"])
+print("FP:", val_metrics["FP"])
+print("FN:", val_metrics["FN"])
+
+print(
+    "\nAverage Epoch Time:",
+    round(np.mean(epoch_times), 4),
+    "seconds"
+)
+
+# 12. SAVE MODEL WEIGHTS
+
+model_path = os.path.join(
+    SAVE_DIR,
+    f"DenseNet121_seed{SEED}.pth"
+)
+
+torch.save(model.state_dict(), model_path)
+
+print("\nModel saved to:", model_path)
+
+# 13. SAVE VALIDATION RESULTS
+
+results_df = pd.DataFrame([{
+    "Model": "DenseNet121",
+    "Seed": SEED,
+    "Validation Recall": val_metrics["Recall"],
+    "Validation Specificity": val_metrics["Specificity"],
+    "Validation AUC": val_metrics["AUC"],
+    "Validation Accuracy": val_metrics["Accuracy"],
+    "Average Epoch Time": np.mean(epoch_times)
+}])
+
+results_df.to_csv(
+    os.path.join(SAVE_DIR, "DenseNet121_results.csv"),
+    index=False
+)
+
+display(results_df.round(4))
+
+print("\nDenseNet121 training complete!")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+import torch
+import torch.nn as nn
+from torchvision.models import densenet121
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+model = densenet121(weights=None)
+model.classifier = nn.Linear(model.classifier.in_features, 2)
+
+model.load_state_dict(
+    torch.load(
+        "/content/DenseNet121_seed42.pth",
+        map_location=device,
+        weights_only=True
+    )
+)
+
+model = model.to(device)
+model.eval()
+
+print("DenseNet121 loaded successfully!")
+
+
+
+TRAINED DATA LINK
+https://drive.google.com/file/d/1FiUVgv2bO1ikl0Oo_1UwAykDVgj3DCkG/view?usp=sharing
+
+
+
+
+
+
+
+
+
